@@ -1,0 +1,52 @@
+router:
+  name: enterprise-multi-model-router
+
+server:
+  host: 127.0.0.1
+  port: 8080
+
+retry:
+  max_retries: 1
+  base_delay_ms: 150
+  max_delay_ms: 1500
+  backoff_multiplier: 2.0
+  retry_on_status: [429, 500, 502, 503, 504]
+
+circuit_breaker:
+  failure_threshold: 2
+  cooldown_seconds: 30
+  half_open_max_calls: 1
+
+providers:
+  - name: claude-primary
+    kind: claude
+    priority: 1
+    enabled: true
+    model: claude-sonnet-4-5
+    endpoint: https://api.anthropic.com/v1/messages
+    api_key_env: ANTHROPIC_API_KEY
+    timeout_seconds: 15.0
+    max_tokens: 1024
+    temperature: 0.2
+
+  - name: gemini-secondary
+    kind: gemini
+    priority: 2
+    enabled: true
+    model: gemini-2.5-flash
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    api_key_env: GEMINI_API_KEY
+    timeout_seconds: 15.0
+    max_tokens: 1024
+    temperature: 0.2
+
+  - name: local-ollama-fallback
+    kind: local
+    priority: 3
+    enabled: true
+    model: llama3.2:latest
+    endpoint: "${LOCAL_LLM_ENDPOINT:-http://127.0.0.1:11434/v1/chat/completions}"
+    api_key_env: LOCAL_LLM_API_KEY
+    timeout_seconds: 30.0
+    max_tokens: 1024
+    temperature: 0.2
