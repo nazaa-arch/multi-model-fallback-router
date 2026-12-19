@@ -1,5 +1,7 @@
 # Multi-Model Fallback Router (Claude / Gemini / Local LLM)
 
+[![CI](https://github.com/nazaa-arch/multi-model-fallback-router/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/multi-model-fallback-router/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--19-2ea44f) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+
 A lightweight, YAML-configured multi-model fallback router that fails over seamlessly across **Anthropic Claude**, **Google Gemini**, and **local LLM gateways** (Ollama, vLLM, LM Studio, llama.cpp). Built to eliminate single-vendor quota bottlenecks, HTTP `429` rate limits, and upstream outages with zero required external Python dependencies.
 
 ## Purpose & Key Features
