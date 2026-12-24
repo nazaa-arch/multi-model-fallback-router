@@ -1,0 +1,110 @@
+router:
+  name: production-multi-provider-router
+  strategy: lowest-cost
+  ewma_alpha: 0.3
+  budgets:
+    global: 25.0
+    "role:planner": 5.0
+    "role:coder": 15.0
+    "feature:summarize": 2.5
+
+server:
+  host: 0.0.0.0
+  port: 8080
+
+retry:
+  max_retries: 2
+  base_delay_ms: 150
+  max_delay_ms: 2500
+  backoff_multiplier: 2.0
+  jitter_ratio: 0.25
+  retry_on_status: [429, 500, 502, 503, 504]
+
+circuit_breaker:
+  failure_threshold: 3
+  failure_rate_threshold: 0.5
+  min_samples_for_rate: 6
+  window_size: 20
+  cooldown_seconds: 30
+  half_open_max_calls: 2
+  half_open_success_threshold: 2
+
+providers:
+  - name: deepseek-primary
+    kind: deepseek
+    priority: 1
+    enabled: true
+    model: deepseek-chat
+    endpoint: https://api.deepseek.com/v1/chat/completions
+    api_key_env: DEEPSEEK_API_KEY
+    timeout_seconds: 15.0
+    max_tokens: 2048
+    temperature: 0.2
+    cost_per_1m_input_tokens: 0.14
+    cost_per_1m_output_tokens: 0.28
+    initial_latency_ms: 320.0
+
+  - name: gemini-flash
+    kind: gemini
+    priority: 2
+    enabled: true
+    model: gemini-2.5-flash
+    endpoint: "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    api_key_env: GEMINI_API_KEY
+    timeout_seconds: 15.0
+    max_tokens: 2048
+    temperature: 0.2
+    cost_per_1m_input_tokens: 0.15
+    cost_per_1m_output_tokens: 0.60
+    initial_latency_ms: 240.0
+
+  - name: openrouter-pool
+    kind: openrouter
+    priority: 3
+    enabled: true
+    model: openai/gpt-4o-mini
+    endpoint: https://openrouter.ai/api/v1/chat/completions
+    api_key_env: OPENROUTER_API_KEY
+    timeout_seconds: 20.0
+    max_tokens: 2048
+    temperature: 0.2
+    cost_per_1m_input_tokens: 0.20
+    cost_per_1m_output_tokens: 0.80
+    initial_latency_ms: 350.0
+
+  - name: openai-direct
+    kind: openai
+    priority: 4
+    enabled: true
+    model: gpt-4o-mini
+    endpoint: https://api.openai.com/v1/chat/completions
+    api_key_env: OPENAI_API_KEY
+    timeout_seconds: 20.0
+    max_tokens: 2048
+    temperature: 0.2
+    cost_per_1m_input_tokens: 0.15
+    cost_per_1m_output_tokens: 0.60
+    initial_latency_ms: 300.0
+
+  - name: ollama-local
+    kind: ollama
+    priority: 5
+    enabled: true
+    model: llama3.2:latest
+    endpoint: "${LOCAL_LLM_ENDPOINT:-http://127.0.0.1:11434/v1/chat/completions}"
+    timeout_seconds: 30.0
+    max_tokens: 2048
+    temperature: 0.2
+    cost_per_1m_input_tokens: 0.0
+    cost_per_1m_output_tokens: 0.0
+    initial_latency_ms: 190.0
+
+  - name: offline-mock-last-resort
+    kind: mock
+    priority: 6
+    enabled: true
+    model: deterministic-mock-v1
+    endpoint: mock://offline-deterministic
+    cost_per_1m_input_tokens: 0.0
+    cost_per_1m_output_tokens: 0.0
+    initial_latency_ms: 5.0

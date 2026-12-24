@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .providers import ChatMessage, ChatRequest
-from .router import AllProvidersFailedError, FallbackRouter
+from .router import AllProvidersFailedError, BudgetExceededError, FallbackRouter
 
 
 def _build_openai_completion_payload(result_dict: dict[str, Any]) -> dict[str, Any]:
@@ -39,6 +39,10 @@ def _build_openai_completion_payload(result_dict: dict[str, Any]) -> dict[str, A
         "router_metadata": {
             "used_provider": result_dict["used_provider"],
             "fallback_used": result_dict["fallback_used"],
+            "strategy_used": result_dict.get("strategy_used", "priority"),
+            "role": result_dict.get("role", "default"),
+            "feature": result_dict.get("feature", "default"),
+            "cost_usd": result_dict.get("cost_usd", 0.0),
             "total_latency_ms": result_dict["total_latency_ms"],
             "attempts": result_dict["attempts"],
         },
@@ -49,7 +53,7 @@ def make_handler(router: FallbackRouter) -> type[BaseHTTPRequestHandler]:
     """Create a request handler class bound to a FallbackRouter instance."""
 
     class RouterHTTPHandler(BaseHTTPRequestHandler):
-        server_version = "MultiModelFallbackRouter/0.1"
+        server_version = "MultiModelFallbackRouter/1.0"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Silence noisy default stderr logging during tests unless overridden
@@ -71,12 +75,31 @@ def make_handler(router: FallbackRouter) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(encoded)
 
+        def _send_text(
+            self,
+            status_code: int,
+            text: str,
+            content_type: str = "text/plain; version=0.0.4; charset=utf-8",
+        ) -> None:
+            encoded = text.encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
         def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/health", "/status"):
+            if self.path in ("/health", "/status", "/v1/router/status"):
                 self._send_json(HTTPStatus.OK, router.health_status())
+                return
+            if self.path == "/v1/models":
+                self._send_json(HTTPStatus.OK, router.models_list())
                 return
             if self.path == "/metrics":
                 self._send_json(HTTPStatus.OK, router.metrics.snapshot())
+                return
+            if self.path == "/metrics/prometheus":
+                self._send_text(HTTPStatus.OK, router.prometheus_metrics())
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {self.path}"})
 
@@ -121,10 +144,34 @@ def make_handler(router: FallbackRouter) -> type[BaseHTTPRequestHandler]:
                 max_tokens=body.get("max_tokens"),
                 temperature=body.get("temperature"),
                 system=body.get("system"),
+                role=body.get("role") or self.headers.get("X-Router-Role"),
+                feature=body.get("feature") or self.headers.get("X-Router-Feature"),
+                strategy=body.get("strategy") or self.headers.get("X-Router-Strategy"),
+                max_cost_usd=body.get("max_cost_usd"),
+                metadata=dict(body.get("metadata") or {}),
             )
 
             try:
                 result = router.route(req)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            except BudgetExceededError as exc:
+                self._send_json(
+                    HTTPStatus.PAYMENT_REQUIRED,
+                    {
+                        "error": str(exc),
+                        "attempts": [
+                            {
+                                "provider": a.provider,
+                                "status": a.status,
+                                "error": a.error,
+                            }
+                            for a in exc.attempts
+                        ],
+                    },
+                )
+                return
             except AllProvidersFailedError as exc:
                 self._send_json(
                     HTTPStatus.BAD_GATEWAY,
@@ -151,6 +198,8 @@ def make_handler(router: FallbackRouter) -> type[BaseHTTPRequestHandler]:
                     "X-Router-Provider": result.used_provider,
                     "X-Router-Model": result.used_model,
                     "X-Router-Fallback": str(result.fallback_used).lower(),
+                    "X-Router-Strategy": result.strategy_used,
+                    "X-Router-Cost-USD": f"{result.cost_usd:.8f}",
                 },
             )
 

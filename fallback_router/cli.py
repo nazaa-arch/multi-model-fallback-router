@@ -17,7 +17,10 @@ from .server import create_http_server
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fallback_router",
-        description="YAML-configured multi-model fallback router (Claude / Gemini / Local LLM).",
+        description=(
+            "Production multi-model fallback router "
+            "(DeepSeek / Gemini / OpenRouter / OpenAI / Claude / Ollama / Local / Mock)."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -32,6 +35,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--config", default="router.yaml", help="Path to router.yaml")
     p_route.add_argument("--prompt", required=True, help="User prompt to route")
     p_route.add_argument("--system", default=None, help="Optional system instruction")
+    p_route.add_argument(
+        "--strategy",
+        default=None,
+        help="Routing strategy override (priority, lowest-cost, lowest-latency, budget-capped)",
+    )
+    p_route.add_argument("--role", default=None, help="FinOps role tag (e.g. planner, coder)")
+    p_route.add_argument("--feature", default=None, help="FinOps feature tag (e.g. chat, summary)")
+    p_route.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Per-request maximum estimated USD cost for budget-capped strategy",
+    )
     p_route.add_argument(
         "--dry-run",
         action="store_true",
@@ -75,8 +91,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "validate":
         enabled = [p.name for p in config.providers if p.enabled]
         print(
-            f"Valid config '{config.name}': {len(config.providers)} providers "
-            f"({len(enabled)} enabled: {', '.join(enabled)})"
+            f"Valid config '{config.name}' (strategy={config.strategy.value}): "
+            f"{len(config.providers)} providers ({len(enabled)} enabled: {', '.join(enabled)})"
         )
         return 0
 
@@ -86,12 +102,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(status, indent=2))
         else:
-            print(f"Router: {status['router']}")
+            print(f"Router: {status['router']} (strategy={status['strategy']})")
             for p in status["providers"]:
                 state = "enabled" if p["enabled"] else "disabled"
                 print(
                     f"  [{p['priority']}] {p['name']} ({p['kind']} / {p['model']}) "
-                    f"- {state}, circuit={p['circuit_state']}"
+                    f"- {state}, circuit={p['circuit_state']}, "
+                    f"ewma={p['ewma_latency_ms']}ms"
                 )
         return 0
 
@@ -100,7 +117,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_sim = args.dry_run or bool(fail_set)
         transport = SimulatedTransport(fail_set) if use_sim else urllib_transport
         router = FallbackRouter(config, transport=transport)
-        req = ChatRequest.from_prompt(prompt=args.prompt, system=args.system)
+        req = ChatRequest.from_prompt(
+            prompt=args.prompt,
+            system=args.system,
+            role=args.role,
+            feature=args.feature,
+            strategy=args.strategy,
+            max_cost_usd=args.max_cost_usd,
+        )
         try:
             result = router.route(req)
         except AllProvidersFailedError as exc:
@@ -131,7 +155,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(result.to_dict(), indent=2))
         else:
             print(f"Provider : {result.used_provider} ({result.used_model})")
+            print(f"Strategy : {result.strategy_used}")
             print(f"Fallback : {'yes' if result.fallback_used else 'no'}")
+            print(f"Cost USD : ${result.cost_usd:.8f} (role={result.role}, feature={result.feature})")
             print(f"Attempts : {len(result.attempts)}")
             for a in result.attempts:
                 detail = f" ({a.error})" if a.error else ""

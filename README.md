@@ -1,166 +1,131 @@
-# Multi-Model Fallback Router (Claude / Gemini / Local LLM)
+# Multi-Model Fallback Router
 
-[![CI](https://github.com/nazaa-arch/multi-model-fallback-router/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/multi-model-fallback-router/actions/workflows/ci.yml) ![Update](https://img.shields.io/badge/label-update%20%7C%202026--12--19-2ea44f) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
+[![CI](https://github.com/nazaa-arch/multi-model-fallback-router/actions/workflows/ci.yml/badge.svg)](https://github.com/nazaa-arch/multi-model-fallback-router/actions/workflows/ci.yml) ![Release](https://img.shields.io/badge/release-v1.0.0-2ea44f) ![Python](https://img.shields.io/badge/python-3.10%2B-3776ab) ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-A lightweight, YAML-configured multi-model fallback router that fails over seamlessly across **Anthropic Claude**, **Google Gemini**, and **local LLM gateways** (Ollama, vLLM, LM Studio, llama.cpp). Built to eliminate single-vendor quota bottlenecks, HTTP `429` rate limits, and upstream outages with zero required external Python dependencies.
+Production-grade, anti-downtime, cost-optimized multi-provider LLM router and OpenAI-compatible async HTTP gateway supporting **DeepSeek**, **Google Gemini**, **OpenRouter**, **OpenAI**, **Anthropic Claude**, **Ollama**, **local OpenAI-compatible gateways**, and an **offline deterministic Mock provider** for zero-key testing.
 
-## Purpose & Key Features
+## Key Production Capabilities
 
-Relying on a single LLM provider leaves production agents vulnerable to rate-limit spikes, regional outages, and sudden token quota exhaustion. This starter repository provides:
-
-- **YAML-Driven Priority Chain (`router.yaml`)**: Define ordered provider tiers, timeouts, retry policies, circuit breaker thresholds, and `${ENV_VAR:-default}` endpoint/key interpolation with a built-in zero-dependency YAML parser.
-- **Automatic Multi-Vendor Failover**: Translates a unified chat request into native **Claude Messages API**, **Gemini `generateContent`**, and **OpenAI-compatible Local LLM** payloads.
-- **Retries + Exponential Backoff + `Retry-After` Respect**: Automatically retries transient `429` and `5xx` responses before failing over to the next tier.
-- **Thread-Safe Circuit Breaker**: Tracks consecutive failures (`closed` -> `open` -> `half_open`), isolates tripped providers during cooldown, and recovers automatically via probe requests.
-- **OpenAI-Compatible HTTP Gateway & Optional FastAPI Adapter**: Includes a zero-dependency `http.server` gateway (`POST /v1/chat/completions`, `GET /health`, `GET /metrics`) plus an optional FastAPI ASGI wrapper (`fallback_router/fastapi_app.py`).
-- **TypeScript / Next.js Control Plane Starter**: Includes `src/lib/router.ts` and `src/app/page.tsx` mirroring the router and circuit breaker logic with an interactive failover simulator UI.
+- **Production Circuit Breaker (`CLOSED` / `OPEN` / `HALF-OPEN`)**: Per-provider sliding-window **failure-rate** AND **consecutive-error** tripping, configurable cooldown + `Retry-After` enforcement, bounded half-open probe budgets (`half_open_max_calls`), configurable recovery thresholds (`half_open_success_threshold`), and **exponential backoff with symmetric jitter** on retryable errors (`429`, `500`, `502`, `503`, `504`, timeout).
+- **Latency-Aware & Cost-Aware Routing Policies**:
+  - `priority`: deterministic tier order.
+  - `lowest-cost`: ranks candidates by pre-flight estimated USD cost per request.
+  - `lowest-latency`: dynamically prefers the fastest healthy provider via per-provider **EWMA latency tracking** (`ewma_alpha`).
+  - `budget-capped`: enforces per-request (`max_cost_usd`) and cumulative `global` / `role:<name>` / `feature:<name>` USD budget caps, gracefully falling back to `$0` local/mock tiers or raising `BudgetExceededError`.
+- **Per-Role & Per-Feature FinOps Attribution**: Tracks token usage (`input_tokens`, `output_tokens`) and attributed USD spend across `provider`, `role` (e.g., `planner`, `coder`, `reviewer`), and `feature` (e.g., `chat`, `summarize`, `pr-summary`) tags.
+- **OpenAI-Compatible Async FastAPI Gateway + Prometheus Metrics**:
+  - `GET /health` — liveness and healthy provider count.
+  - `GET /v1/models` — OpenAI-compatible model catalog with circuit state and token pricing.
+  - `POST /v1/chat/completions` — OpenAI-compatible completions with `X-Router-Strategy`, `X-Router-Role`, `X-Router-Feature`, and `X-Router-Max-Cost-USD` overrides plus telemetry headers (`X-Router-Provider`, `X-Router-Fallback`, `X-Router-Cost-USD`, `X-Router-Latency-MS`).
+  - `GET /v1/router/status` — live circuit breaker snapshots (state, failure rate, window samples, trips), EWMA latency, and FinOps ledger.
+  - `GET /metrics` — **Prometheus text exposition (`0.0.4`)** for requests, fallbacks, rate limits, circuit states, EWMA latency, and FinOps cost/tokens.
+- **Async Python SDK with Connection Pooling**: `AsyncRouterClient` & `AsyncFallbackRouter` backed by a persistent pooled `httpx.AsyncClient` (`HttpxPooledTransport`), plus a zero-dependency stdlib `FallbackRouter` & `http.server` gateway.
+- **Offline Deterministic Mock Provider (`kind: mock`)**: Zero-key, zero-network deterministic provider for CI pipelines, local development, and last-resort graceful degradation.
 
 ## Architecture
 
 ```text
-Client / Agent Request
+Client / Agent / OpenAI SDK
         │
         ▼
-┌──────────────────────────────────────────────────────────┐
-│                 FallbackRouter Engine                    │
-│  1. Load priority chain & retry policy from router.yaml  │
-│  2. Check per-provider CircuitBreaker state              │
-│  3. Retry transient errors (429/5xx/timeout) w/ backoff  │
-│  4. Fail over automatically to next enabled tier         │
-└───────┬───────────────────────┬───────────────────────┬──┘
-        │ Priority 1            │ Priority 2            │ Priority 3
-        ▼                       ▼                       ▼
-┌───────────────┐       ┌───────────────┐       ┌──────────────────────┐
-│ ClaudeAdapter │       │ GeminiAdapter │       │   LocalLLMAdapter    │
-│ Anthropic API │       │  Gemini API   │       │ Ollama / vLLM / etc. │
-└───────────────┘       └───────────────┘       └──────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│  FastAPI Async Gateway (/v1/chat/completions, /v1/models, /metrics)│
+│  AsyncRouterClient / FallbackRouter                                │
+│  1. Policy selector: priority | lowest-cost | lowest-latency |     │
+│     budget-capped (EWMA latency + FinOps budget ledger)            │
+│  2. Per-provider CircuitBreaker (consecutive + sliding failure %)  │
+│  3. Exponential backoff + jitter on 429/5xx/timeout                │
+│  4. Pooled httpx.AsyncClient + FinOps attribution (role/feature)   │
+└────┬──────────┬───────────┬──────────┬──────────┬──────────┬───────┘
+     ▼          ▼           ▼          ▼          ▼          ▼
+ DeepSeek    Gemini    OpenRouter   OpenAI     Ollama   Offline Mock
 ```
 
-## Project Structure
+## Quick Start
 
-```text
-multi-model-fallback-router/
-├── fallback_router/
-│   ├── __init__.py          # Public package exports
-│   ├── __main__.py          # `python -m fallback_router` entrypoint
-│   ├── yaml_loader.py       # Zero-dependency YAML subset parser & env interpolation
-│   ├── config.py            # Dataclass schema & strict validation
-│   ├── circuit_breaker.py   # Thread-safe closed/open/half_open circuit breaker
-│   ├── providers.py         # Claude, Gemini, Local LLM adapters + SimulatedTransport
-│   ├── router.py            # FallbackRouter engine & RouterMetrics
-│   ├── server.py            # Zero-dependency OpenAI-compatible HTTP server
-│   ├── fastapi_app.py       # Optional FastAPI ASGI app factory
-│   └── cli.py               # CLI: validate, status, route, serve
-├── src/
-│   ├── lib/
-│   │   ├── types.ts         # Shared TypeScript router types
-│   │   └── router.ts        # TypeScript FallbackRouter & CircuitBreaker
-│   └── app/
-│       ├── layout.tsx       # Next.js root layout
-│       ├── globals.css      # Dashboard theme styles
-│       └── page.tsx         # Interactive failover simulator UI
-├── tests/                   # Python unittest suite
-├── router.yaml              # Sample multi-tier configuration
-├── pyproject.toml           # Python packaging metadata
-├── package.json             # Next.js / TypeScript starter manifest
-└── tsconfig.json            # TypeScript compiler config
-```
+### Install
 
-## Quick Start (Python — Zero Dependencies)
-
-Python 3.10+ standard library is all you need to run the CLI, HTTP gateway, and tests.
-
-### 1. Validate `router.yaml`
-
-```bash
-python -m fallback_router validate --config router.yaml
-python -m fallback_router status --config router.yaml
-```
-
-### 2. Simulate Multi-Tier Failover Offline (`--dry-run` / `--simulate-fail`)
-
-Simulate Claude hitting HTTP `429` and Gemini returning HTTP `503` so the router automatically fails over to the local Ollama gateway:
-
-```bash
-python -m fallback_router route \
-  --config router.yaml \
-  --prompt "Summarize today's deployment checklist" \
-  --simulate-fail claude,gemini
-```
-
-Add `--json` for full attempt telemetry:
-
-```bash
-python -m fallback_router route \
-  --config router.yaml \
-  --prompt "Health probe" \
-  --simulate-fail claude \
-  --json
-```
-
-### 3. Run Against Live Providers
-
-Export your API keys (and optionally override `LOCAL_LLM_ENDPOINT`) and run without `--dry-run`:
-
-```bash
-export ANTHROPIC_API_KEY="sk-ant-..."
-export GEMINI_API_KEY="AIza..."
-export LOCAL_LLM_ENDPOINT="http://127.0.0.1:11434/v1/chat/completions"
-
-python -m fallback_router route --config router.yaml --prompt "Hello from fallback router"
-```
-
-### 4. Start the OpenAI-Compatible HTTP Gateway
-
-```bash
-python -m fallback_router serve --config router.yaml --port 8080
-```
-
-Test with `curl`:
-
-```bash
-curl -s http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages": [{"role": "user", "content": "Explain circuit breakers in 1 sentence."}]}'
-```
-
-Inspect health and telemetry:
-
-```bash
-curl -s http://127.0.0.1:8080/health
-curl -s http://127.0.0.1:8080/metrics
-```
-
-### Optional FastAPI Deployment
-
-If you prefer ASGI with FastAPI & Uvicorn:
+Core CLI and sync router require zero external dependencies (Python 3.10+ stdlib). For the async pooled SDK and FastAPI gateway:
 
 ```bash
 pip install -e ".[fastapi]"
+# Development + test suite
+pip install -e ".[dev]"
 ```
+
+### 1. Validate Configuration
+
+```bash
+python -m fallback_router validate --config router.yaml
+python -m fallback_router validate --config router.production.yaml
+python -m fallback_router status --config router.production.yaml
+```
+
+### 2. CLI Routing with Policies & Chaos Simulation
+
+```bash
+python -m fallback_router route \
+  --config router.production.yaml \
+  --prompt "Summarize today's deployment checklist" \
+  --strategy lowest-cost \
+  --role reviewer \
+  --feature deploy-summary \
+  --simulate-fail deepseek,gemini \
+  --json
+```
+
+### 3. Async Python SDK (Pooled `httpx.AsyncClient`)
 
 ```python
-from fallback_router import FallbackRouter, load_config
+import asyncio
+from fallback_router import AsyncRouterClient, load_config
+
+async def main() -> None:
+    cfg = load_config("router.production.yaml")
+    async with AsyncRouterClient(cfg) as client:
+        res = await client.complete(
+            "Explain circuit breakers in one sentence.",
+            strategy="lowest-latency",
+            role="coder",
+            feature="docs",
+        )
+        print(res.used_provider, res.cost_usd, res.response.content)
+        print(client.finops_report())
+
+asyncio.run(main())
+```
+
+### 4. Run the Async FastAPI Gateway
+
+```python
+from fallback_router import load_config
 from fallback_router.fastapi_app import create_fastapi_app
 
-app = create_fastapi_app(FallbackRouter(load_config("router.yaml")))
+app = create_fastapi_app(load_config("router.production.yaml"))
+# Run with: uvicorn my_gateway:app --host 0.0.0.0 --port 8080
 ```
 
-## TypeScript / Next.js Dashboard Starter
-
-To run the interactive failover simulator dashboard:
+Query endpoints:
 
 ```bash
-npm install
-npm run dev
+curl -s http://127.0.0.1:8080/health
+curl -s http://127.0.0.1:8080/v1/models
+curl -s http://127.0.0.1:8080/v1/router/status
+curl -s http://127.0.0.1:8080/metrics
+
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Router-Strategy: budget-capped" \
+  -H "X-Router-Role: planner" \
+  -H "X-Router-Feature: roadmap" \
+  -d '{"messages": [{"role": "user", "content": "Draft Q4 migration steps."}]}'
 ```
 
-Open `http://localhost:3000` to toggle simulated outages (`429` / `503`) per provider and inspect circuit breaker trips and attempt traces.
-
-## Running Tests
+## Running Tests & Linting
 
 ```bash
-python -m unittest discover -s tests -v
+ruff check fallback_router tests
+pytest -v
 ```
 
 ## License

@@ -1,9 +1,10 @@
-"""Thread-safe circuit breaker state machine for provider failover."""
+"""Thread-safe production circuit breaker with consecutive-error and failure-rate tripping."""
 
 from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
@@ -22,12 +23,15 @@ class CircuitSnapshot:
     provider: str
     state: CircuitState
     consecutive_failures: int
+    failure_rate: float
+    window_samples: int
     open_until_remaining_s: float
     total_trips: int
+    half_open_in_flight: int = 0
 
 
 class CircuitBreaker:
-    """Tracks consecutive failures and isolates unhealthy providers."""
+    """Tracks consecutive errors and sliding-window failure rate to isolate unhealthy providers."""
 
     def __init__(
         self,
@@ -43,7 +47,9 @@ class CircuitBreaker:
         self._consecutive_failures = 0
         self._opened_until = 0.0
         self._half_open_in_flight = 0
+        self._half_open_successes = 0
         self._total_trips = 0
+        self._window: deque[bool] = deque(maxlen=config.window_size)
 
     @property
     def state(self) -> CircuitState:
@@ -55,6 +61,13 @@ class CircuitBreaker:
         if self._state == CircuitState.OPEN and now >= self._opened_until:
             self._state = CircuitState.HALF_OPEN
             self._half_open_in_flight = 0
+            self._half_open_successes = 0
+
+    def _current_failure_rate_locked(self) -> float:
+        if not self._window:
+            return 0.0
+        failures = sum(1 for ok in self._window if not ok)
+        return failures / len(self._window)
 
     def allow_request(self) -> bool:
         """Return True if a request is permitted to hit this provider."""
@@ -72,25 +85,48 @@ class CircuitBreaker:
             return False
 
     def record_success(self) -> None:
-        """Reset failure counters and close the circuit."""
+        """Record a successful call; closes the circuit once half-open probe budget succeeds."""
         with self._lock:
-            self._state = CircuitState.CLOSED
+            self._window.append(True)
             self._consecutive_failures = 0
-            self._opened_until = 0.0
-            self._half_open_in_flight = 0
-
-    def record_failure(self, retry_after_seconds: float | None = None) -> None:
-        """Record a failure and open the circuit if threshold is reached."""
-        with self._lock:
-            now = self._clock()
             if self._state == CircuitState.HALF_OPEN:
                 self._half_open_in_flight = max(0, self._half_open_in_flight - 1)
+                self._half_open_successes += 1
+                if self._half_open_successes >= self._config.half_open_success_threshold:
+                    self._state = CircuitState.CLOSED
+                    self._opened_until = 0.0
+                    self._half_open_in_flight = 0
+                    self._half_open_successes = 0
+                    # Clear stale failures so recovered provider gets a clean window
+                    self._window.clear()
+                    self._window.append(True)
+                return
+
+            self._state = CircuitState.CLOSED
+            self._opened_until = 0.0
+            self._half_open_in_flight = 0
+            self._half_open_successes = 0
+
+    def record_failure(self, retry_after_seconds: float | None = None) -> None:
+        """Record a failure and open the circuit on consecutive errors, failure rate, or Retry-After."""
+        with self._lock:
+            now = self._clock()
+            self._window.append(False)
+
+            if self._state == CircuitState.HALF_OPEN:
+                self._half_open_in_flight = max(0, self._half_open_in_flight - 1)
+                self._half_open_successes = 0
                 self._trip_locked(now, retry_after_seconds)
                 return
 
             self._consecutive_failures += 1
+            rate_tripped = (
+                len(self._window) >= self._config.min_samples_for_rate
+                and self._current_failure_rate_locked() >= self._config.failure_rate_threshold
+            )
             if (
                 self._consecutive_failures >= self._config.failure_threshold
+                or rate_tripped
                 or (retry_after_seconds is not None and retry_after_seconds > 0)
             ):
                 self._trip_locked(now, retry_after_seconds)
@@ -109,6 +145,8 @@ class CircuitBreaker:
             self._consecutive_failures = 0
             self._opened_until = 0.0
             self._half_open_in_flight = 0
+            self._half_open_successes = 0
+            self._window.clear()
 
     def snapshot(self) -> CircuitSnapshot:
         with self._lock:
@@ -123,8 +161,11 @@ class CircuitBreaker:
                 provider=self.provider_name,
                 state=self._state,
                 consecutive_failures=self._consecutive_failures,
+                failure_rate=round(self._current_failure_rate_locked(), 4),
+                window_samples=len(self._window),
                 open_until_remaining_s=round(remaining, 3),
                 total_trips=self._total_trips,
+                half_open_in_flight=self._half_open_in_flight,
             )
 
 

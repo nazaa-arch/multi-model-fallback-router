@@ -1,17 +1,19 @@
-"""Provider request/response models and HTTP adapters (Claude, Gemini, Local LLM)."""
+"""Provider request/response models and HTTP adapters (DeepSeek, Gemini, OpenRouter, OpenAI, Claude, Ollama, Local, Mock)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from .config import ProviderConfig
 
 TransportResponse = tuple[int, dict[str, str], bytes]
 TransportFn = Callable[[str, dict[str, str], bytes, float], TransportResponse]
+AsyncTransportFn = Callable[[str, dict[str, str], bytes, float], Awaitable[TransportResponse]]
 
 
 @dataclass(frozen=True)
@@ -26,7 +28,19 @@ class ChatRequest:
     max_tokens: int | None = None
     temperature: float | None = None
     system: str | None = None
+    role: str | None = None
+    feature: str | None = None
+    strategy: str | None = None
+    max_cost_usd: float | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def resolved_role(self) -> str:
+        return self.role or str(self.metadata.get("role") or "default")
+
+    @property
+    def resolved_feature(self) -> str:
+        return self.feature or str(self.metadata.get("feature") or "default")
 
     @classmethod
     def from_prompt(
@@ -35,12 +49,22 @@ class ChatRequest:
         system: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        role: str | None = None,
+        feature: str | None = None,
+        strategy: str | None = None,
+        max_cost_usd: float | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> "ChatRequest":
         return cls(
             messages=(ChatMessage(role="user", content=prompt),),
             system=system,
             max_tokens=max_tokens,
             temperature=temperature,
+            role=role,
+            feature=feature,
+            strategy=strategy,
+            max_cost_usd=max_cost_usd,
+            metadata=dict(metadata or {}),
         )
 
 
@@ -75,6 +99,34 @@ class ProviderError(RuntimeError):
         self.is_rate_limit = is_rate_limit
 
 
+def estimate_input_tokens(request: ChatRequest) -> int:
+    """Rough deterministic token estimate (~4 chars/token) for pre-flight cost estimation."""
+    total_chars = len(request.system or "")
+    for msg in request.messages:
+        total_chars += len(msg.content)
+    return max(1, (total_chars + 3) // 4)
+
+
+def estimate_request_cost_usd(config: ProviderConfig, request: ChatRequest) -> float:
+    """Estimate request cost in USD based on provider pricing and expected token counts."""
+    in_tokens = estimate_input_tokens(request)
+    out_tokens = request.max_tokens if request.max_tokens is not None else min(config.max_tokens, 256)
+    return (
+        (in_tokens * config.cost_per_1m_input_tokens)
+        + (out_tokens * config.cost_per_1m_output_tokens)
+    ) / 1_000_000.0
+
+
+def calculate_usage_cost_usd(config: ProviderConfig, usage: dict[str, int]) -> float:
+    """Calculate actual USD cost from returned provider token usage."""
+    in_tokens = max(0, int(usage.get("input_tokens", 0)))
+    out_tokens = max(0, int(usage.get("output_tokens", 0)))
+    return (
+        (in_tokens * config.cost_per_1m_input_tokens)
+        + (out_tokens * config.cost_per_1m_output_tokens)
+    ) / 1_000_000.0
+
+
 def urllib_transport(
     url: str,
     headers: dict[str, str],
@@ -96,11 +148,14 @@ def urllib_transport(
 
 
 class SimulatedTransport:
-    """Deterministic offline transport for dry-runs, demos, and simulations."""
+    """Deterministic offline transport for dry-runs, demos, and multi-provider simulations."""
 
     def __init__(self, fail_providers: set[str] | None = None) -> None:
-        self.fail_providers = {name.strip() for name in (fail_providers or set()) if name.strip()}
+        self.fail_providers = {name.strip().lower() for name in (fail_providers or set()) if name.strip()}
         self.calls: list[dict[str, Any]] = []
+
+    def _should_fail(self, kind: str) -> bool:
+        return kind in self.fail_providers or any(p.startswith(kind) for p in self.fail_providers)
 
     def __call__(
         self,
@@ -110,12 +165,12 @@ class SimulatedTransport:
         timeout: float,
     ) -> TransportResponse:
         payload = json.loads(body.decode("utf-8"))
-        self.calls.append({"url": url, "payload": payload})
+        self.calls.append({"url": url, "headers": headers, "payload": payload})
+        url_l = url.lower()
+        header_keys = {k.lower() for k in headers}
 
-        if "anthropic.com" in url or "x-api-key" in {k.lower() for k in headers}:
-            if "claude" in self.fail_providers or any(
-                p.startswith("claude") for p in self.fail_providers
-            ):
+        if "anthropic.com" in url_l or "x-api-key" in header_keys:
+            if self._should_fail("claude"):
                 return (
                     429,
                     {"retry-after": "2"},
@@ -141,10 +196,8 @@ class SimulatedTransport:
                 ).encode("utf-8"),
             )
 
-        if "generativelanguage.googleapis.com" in url or ":generateContent" in url:
-            if "gemini" in self.fail_providers or any(
-                p.startswith("gemini") for p in self.fail_providers
-            ):
+        if "generativelanguage.googleapis.com" in url_l or ":generatecontent" in url_l:
+            if self._should_fail("gemini"):
                 return (
                     503,
                     {},
@@ -176,9 +229,88 @@ class SimulatedTransport:
                 ).encode("utf-8"),
             )
 
-        if "local" in self.fail_providers or any(
-            p.startswith("local") for p in self.fail_providers
-        ):
+        if "deepseek.com" in url_l:
+            if self._should_fail("deepseek"):
+                return (
+                    429,
+                    {"retry-after": "1"},
+                    json.dumps({"error": {"message": "DeepSeek rate limit exceeded"}}).encode("utf-8"),
+                )
+            return (
+                200,
+                {},
+                json.dumps(
+                    {
+                        "id": "chatcmpl-deepseek-sim",
+                        "model": payload.get("model", "deepseek-chat"),
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "[Simulated DeepSeek] Cost-optimized response.",
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 14},
+                    }
+                ).encode("utf-8"),
+            )
+
+        if "openrouter.ai" in url_l:
+            if self._should_fail("openrouter"):
+                return (
+                    503,
+                    {},
+                    json.dumps({"error": {"message": "OpenRouter upstream overloaded"}}).encode("utf-8"),
+                )
+            return (
+                200,
+                {},
+                json.dumps(
+                    {
+                        "id": "chatcmpl-openrouter-sim",
+                        "model": payload.get("model", "openrouter/auto"),
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "[Simulated OpenRouter] Aggregated route response.",
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 15},
+                    }
+                ).encode("utf-8"),
+            )
+
+        if "api.openai.com" in url_l:
+            if self._should_fail("openai"):
+                return (
+                    500,
+                    {},
+                    json.dumps({"error": {"message": "OpenAI internal server error"}}).encode("utf-8"),
+                )
+            return (
+                200,
+                {},
+                json.dumps(
+                    {
+                        "id": "chatcmpl-openai-sim",
+                        "model": payload.get("model", "gpt-4o-mini"),
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "[Simulated OpenAI] Primary completion response.",
+                                }
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 22, "completion_tokens": 16},
+                    }
+                ).encode("utf-8"),
+            )
+
+        if self._should_fail("local") or self._should_fail("ollama"):
             return (
                 502,
                 {},
@@ -250,6 +382,30 @@ class ProviderAdapter:
     def parse_response(self, body: bytes) -> ChatResponse:
         raise NotImplementedError
 
+    def _handle_http_result(
+        self,
+        status_code: int,
+        resp_headers: dict[str, str],
+        resp_body: bytes,
+        retry_statuses: tuple[int, ...],
+    ) -> ChatResponse:
+        if 200 <= status_code < 300:
+            return self.parse_response(resp_body)
+
+        msg = _extract_error_message(resp_body, status_code)
+        retry_after = _parse_retry_after(resp_headers)
+        is_rate_limit = status_code == 429 or "rate limit" in msg.lower() or "quota" in msg.lower()
+        retryable = _is_retryable_status(status_code, retry_statuses)
+        raise ProviderError(
+            provider=self.config.name,
+            kind=self.config.kind,
+            message=f"{self.config.name} ({self.config.kind}) HTTP {status_code}: {msg}",
+            status_code=status_code,
+            retryable=retryable,
+            retry_after=retry_after,
+            is_rate_limit=is_rate_limit,
+        )
+
     def invoke(
         self,
         request: ChatRequest,
@@ -280,22 +436,39 @@ class ProviderAdapter:
                 retryable=True,
             ) from exc
 
-        if 200 <= status_code < 300:
-            return self.parse_response(resp_body)
+        return self._handle_http_result(status_code, resp_headers, resp_body, retry_statuses)
 
-        msg = _extract_error_message(resp_body, status_code)
-        retry_after = _parse_retry_after(resp_headers)
-        is_rate_limit = status_code == 429 or "rate limit" in msg.lower() or "quota" in msg.lower()
-        retryable = _is_retryable_status(status_code, retry_statuses)
-        raise ProviderError(
-            provider=self.config.name,
-            kind=self.config.kind,
-            message=f"{self.config.name} ({self.config.kind}) HTTP {status_code}: {msg}",
-            status_code=status_code,
-            retryable=retryable,
-            retry_after=retry_after,
-            is_rate_limit=is_rate_limit,
-        )
+    async def invoke_async(
+        self,
+        request: ChatRequest,
+        transport: AsyncTransportFn,
+        retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504),
+    ) -> ChatResponse:
+        url, headers, body = self.build_request(request)
+        try:
+            status_code, resp_headers, resp_body = await transport(
+                url, headers, body, self.config.timeout_seconds
+            )
+        except ProviderError:
+            raise
+        except TimeoutError as exc:
+            raise ProviderError(
+                provider=self.config.name,
+                kind=self.config.kind,
+                message=f"Request timed out after {self.config.timeout_seconds}s: {exc}",
+                status_code=504,
+                retryable=True,
+            ) from exc
+        except (ConnectionError, OSError) as exc:
+            raise ProviderError(
+                provider=self.config.name,
+                kind=self.config.kind,
+                message=f"Connection error: {exc}",
+                status_code=None,
+                retryable=True,
+            ) from exc
+
+        return self._handle_http_result(status_code, resp_headers, resp_body, retry_statuses)
 
 
 class ClaudeAdapter(ProviderAdapter):
@@ -433,12 +606,16 @@ class GeminiAdapter(ProviderAdapter):
 
 
 class LocalLLMAdapter(ProviderAdapter):
-    """OpenAI-compatible adapter for local LLM gateways (Ollama, vLLM, llama.cpp)."""
+    """OpenAI-compatible adapter for local & cloud OpenAI-schema gateways."""
+
+    def _extra_headers(self) -> dict[str, str]:
+        return {}
 
     def build_request(self, request: ChatRequest) -> tuple[str, dict[str, str], bytes]:
         api_key = self.config.resolve_api_key()
         headers = {
             "content-type": "application/json",
+            **self._extra_headers(),
             **self.config.headers,
         }
         if api_key:
@@ -471,7 +648,7 @@ class LocalLLMAdapter(ProviderAdapter):
             raise ProviderError(
                 provider=self.config.name,
                 kind=self.config.kind,
-                message="Local/OpenAI-compatible gateway returned empty choices",
+                message=f"{self.config.name} returned empty choices",
                 retryable=True,
             )
         usage_raw = data.get("usage") or {}
@@ -488,6 +665,84 @@ class LocalLLMAdapter(ProviderAdapter):
         )
 
 
+class DeepSeekAdapter(LocalLLMAdapter):
+    """DeepSeek OpenAI-compatible chat completions adapter."""
+
+
+class OpenAIAdapter(LocalLLMAdapter):
+    """OpenAI chat completions adapter."""
+
+
+class OllamaAdapter(LocalLLMAdapter):
+    """Ollama local OpenAI-compatible adapter."""
+
+
+class OpenRouterAdapter(LocalLLMAdapter):
+    """OpenRouter aggregator adapter with recommended attribution headers."""
+
+    def _extra_headers(self) -> dict[str, str]:
+        return {
+            "HTTP-Referer": "https://github.com/nazaa-arch/multi-model-fallback-router",
+            "X-Title": "multi-model-fallback-router",
+        }
+
+
+class MockAdapter(ProviderAdapter):
+    """Deterministic zero-key offline provider for local dev, CI, and fallback testing."""
+
+    def _deterministic_response(self, request: ChatRequest) -> ChatResponse:
+        prompt_text = " ".join(m.content for m in request.messages).strip()
+        digest = hashlib.sha256(
+            f"{self.config.name}:{self.config.model}:{prompt_text}".encode("utf-8")
+        ).hexdigest()[:8]
+        in_tokens = estimate_input_tokens(request)
+        content = (
+            f"[Mock:{self.config.model}#{digest}] Deterministic offline reply for: "
+            f"{prompt_text[:80]}"
+        ).strip()
+        out_tokens = max(1, (len(content) + 3) // 4)
+        return ChatResponse(
+            provider=self.config.name,
+            model=self.config.model,
+            content=content,
+            usage={"input_tokens": in_tokens, "output_tokens": out_tokens},
+            raw={"mock": True, "digest": digest},
+        )
+
+    def build_request(self, request: ChatRequest) -> tuple[str, dict[str, str], bytes]:
+        payload = {
+            "model": self.config.model,
+            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+        }
+        return self.config.endpoint, {}, json.dumps(payload).encode("utf-8")
+
+    def parse_response(self, body: bytes) -> ChatResponse:
+        data = json.loads(body.decode("utf-8"))
+        return ChatResponse(
+            provider=self.config.name,
+            model=str(data.get("model", self.config.model)),
+            content=str(data.get("content", "")),
+            usage=dict(data.get("usage") or {}),
+            raw=data,
+        )
+
+    def invoke(
+        self,
+        request: ChatRequest,
+        transport: TransportFn,
+        retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504),
+    ) -> ChatResponse:
+        return self._deterministic_response(request)
+
+    async def invoke_async(
+        self,
+        request: ChatRequest,
+        transport: AsyncTransportFn,
+        retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504),
+    ) -> ChatResponse:
+        return self._deterministic_response(request)
+
+
 def create_adapter(config: ProviderConfig) -> ProviderAdapter:
     """Factory returning the matching ProviderAdapter for a ProviderConfig."""
     kind = config.kind.lower()
@@ -495,6 +750,16 @@ def create_adapter(config: ProviderConfig) -> ProviderAdapter:
         return ClaudeAdapter(config)
     if kind == "gemini":
         return GeminiAdapter(config)
+    if kind == "deepseek":
+        return DeepSeekAdapter(config)
+    if kind == "openrouter":
+        return OpenRouterAdapter(config)
+    if kind == "openai":
+        return OpenAIAdapter(config)
+    if kind == "ollama":
+        return OllamaAdapter(config)
+    if kind == "mock":
+        return MockAdapter(config)
     if kind in ("local", "openai_compatible"):
         return LocalLLMAdapter(config)
     raise ValueError(f"Unsupported provider kind: {config.kind!r}")
